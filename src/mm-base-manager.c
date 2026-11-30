@@ -21,6 +21,11 @@
 
 #include <string.h>
 #include <ctype.h>
+#if !defined WITH_UDEV
+# include <sys/socket.h>
+# include <linux/netlink.h>
+# include <unistd.h>
+#endif
 
 #include <gmodule.h>
 
@@ -848,6 +853,169 @@ process_initial_kernel_events (MMBaseManager *self)
     g_free (contents);
 }
 
+#if !defined WITH_UDEV
+static void
+report_sysfs_device (MMBaseManager *self,
+                     const gchar   *action,
+                     const gchar   *subsystem,
+                     const gchar   *name)
+{
+    MMKernelEventProperties *props;
+    GError *error = NULL;
+
+    props = mm_kernel_event_properties_new ();
+    mm_kernel_event_properties_set_action (props, action);
+    mm_kernel_event_properties_set_subsystem (props, subsystem);
+    mm_kernel_event_properties_set_name (props, name);
+
+    if (!handle_kernel_event (self, props, &error)) {
+        mm_obj_dbg (self, "netlink/sysfs event %s %s/%s ignored: %s",
+                    action, subsystem, name, error ? error->message : "unknown");
+        g_clear_error (&error);
+    }
+    g_object_unref (props);
+}
+
+static void
+coldplug_scan_class (MMBaseManager *self,
+                     const gchar   *subsystem,
+                     const gchar   *prefix)
+{
+    gchar *dir_path;
+    GDir  *dir;
+    const gchar *name;
+
+    dir_path = g_build_filename ("/sys/class", subsystem, NULL);
+    dir = g_dir_open (dir_path, 0, NULL);
+    if (dir) {
+        while ((name = g_dir_read_name (dir)) != NULL) {
+            if (prefix && !g_str_has_prefix (name, prefix))
+                continue;
+            mm_obj_dbg (self, "coldplug %s/%s", subsystem, name);
+            report_sysfs_device (self, "add", subsystem, name);
+        }
+        g_dir_close (dir);
+    }
+    g_free (dir_path);
+}
+
+typedef struct {
+    MMBaseManager *self;
+    gchar         *action;
+    gchar         *subsystem;
+    gchar         *name;
+} DelayedUevent;
+
+static gboolean
+delayed_uevent_cb (gpointer user_data)
+{
+    DelayedUevent *du = user_data;
+    report_sysfs_device (du->self, du->action, du->subsystem, du->name);
+    g_object_unref (du->self);
+    g_free (du->action);
+    g_free (du->subsystem);
+    g_free (du->name);
+    g_free (du);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+netlink_uevent_cb (GIOChannel   *source,
+                   GIOCondition  condition,
+                   gpointer      user_data)
+{
+    MMBaseManager *self = MM_BASE_MANAGER (user_data);
+    gchar buf[4096];
+    ssize_t len;
+    int fd;
+    const gchar *p, *end;
+    const gchar *action = NULL, *subsystem = NULL, *devname = NULL, *iface = NULL, *devpath = NULL;
+
+    if (condition & (G_IO_HUP | G_IO_ERR | G_IO_NVAL))
+        return G_SOURCE_REMOVE;
+
+    fd = g_io_channel_unix_get_fd (source);
+    len = recv (fd, buf, sizeof (buf) - 1, MSG_DONTWAIT);
+    if (len <= 0)
+        return G_SOURCE_CONTINUE;
+    buf[len] = '\0';
+
+    p = buf;
+    end = buf + len;
+    while (p < end) {
+        if (g_str_has_prefix (p, "ACTION="))
+            action = p + 7;
+        else if (g_str_has_prefix (p, "SUBSYSTEM="))
+            subsystem = p + 10;
+        else if (g_str_has_prefix (p, "DEVNAME="))
+            devname = p + 8;
+        else if (g_str_has_prefix (p, "INTERFACE="))
+            iface = p + 10;
+        else if (g_str_has_prefix (p, "DEVPATH="))
+            devpath = p + 8;
+        p += strlen (p) + 1;
+    }
+
+    if (action && subsystem &&
+        (g_str_equal (action, "add") || g_str_equal (action, "remove")) &&
+        (g_str_equal (subsystem, "wwan") || g_str_equal (subsystem, "net"))) {
+        const gchar *name = devname ? devname : (iface ? iface : (devpath ? strrchr (devpath, '/') : NULL));
+        if (name && name[0] == '/')
+            name++;
+        if (name && (g_str_equal (subsystem, "wwan") || g_str_has_prefix (name, "wwan") || g_str_has_prefix (name, "rmnet"))) {
+            mm_obj_dbg (self, "netlink uevent: %s %s/%s", action, subsystem, name);
+            if (g_str_equal (action, "add")) {
+                /* Wait 500ms for ueventd to finish creating /dev/<name> */
+                DelayedUevent *du = g_new0 (DelayedUevent, 1);
+                du->self = g_object_ref (self);
+                du->action = g_strdup (action);
+                du->subsystem = g_strdup (subsystem);
+                du->name = g_strdup (name);
+                g_timeout_add (500, delayed_uevent_cb, du);
+            } else {
+                report_sysfs_device (self, action, subsystem, name);
+            }
+        }
+    }
+
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+start_netlink_uevent_monitor (MMBaseManager *self)
+{
+    static gboolean started = FALSE;
+    struct sockaddr_nl sa;
+    int fd;
+    GIOChannel *chan;
+
+    if (started)
+        return;
+
+    fd = socket (AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (fd < 0) {
+        mm_obj_warn (self, "couldn't open NETLINK_KOBJECT_UEVENT socket");
+        return;
+    }
+
+    memset (&sa, 0, sizeof (sa));
+    sa.nl_family = AF_NETLINK;
+    sa.nl_groups = 1;
+    if (bind (fd, (struct sockaddr *)&sa, sizeof (sa)) < 0) {
+        mm_obj_warn (self, "couldn't bind NETLINK_KOBJECT_UEVENT socket");
+        close (fd);
+        return;
+    }
+
+    chan = g_io_channel_unix_new (fd);
+    g_io_channel_set_close_on_unref (chan, TRUE);
+    g_io_add_watch (chan, G_IO_IN | G_IO_ERR | G_IO_HUP, netlink_uevent_cb, self);
+    g_io_channel_unref (chan);
+    started = TRUE;
+    mm_obj_msg (self, "started native NETLINK_KOBJECT_UEVENT monitor");
+}
+#endif
+
 void
 mm_base_manager_start (MMBaseManager *self,
                        gboolean       manual_scan)
@@ -867,8 +1035,12 @@ mm_base_manager_start (MMBaseManager *self,
         process_scan (self, manual_scan);
         mm_obj_dbg (self, "finished device scan...");
     } else
-#endif
         mm_obj_dbg (self, "unsupported %s device scan...", manual_scan ? "manual" : "automatic");
+#else
+    start_netlink_uevent_monitor (self);
+    coldplug_scan_class (self, "wwan", NULL);
+    coldplug_scan_class (self, "net", "wwan");
+#endif
 }
 
 /*****************************************************************************/
