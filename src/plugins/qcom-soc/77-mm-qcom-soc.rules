@@ -13,6 +13,9 @@ LABEL="mm_qcom_soc_process"
 
 # Flag the port as being part of the SoC
 ENV{ID_MM_QCOM_SOC}="1"
+# Skip personalization queries (DMS Get CK Status / UIM Get Configuration)
+# which power down the SIM slot on MSM8916 MPSS while PIN-locked
+ENV{ID_MM_QMI_FACILITY_LOCK_QUERY_REDUCED}="1"
 
 #
 # Add a common physdev UID to all ports in the Qualcomm SoC, so that they

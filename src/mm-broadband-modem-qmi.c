@@ -880,6 +880,80 @@ modem_load_unlock_required_finish (MMIfaceModem  *self,
 static void load_unlock_required_context_step (GTask *task);
 
 static void
+activate_gw_provisioning_ready (QmiClientUim *client,
+                                GAsyncResult *res,
+                                GTask        *task)
+{
+    MMBroadbandModemQmi                         *self = g_task_get_source_object (task);
+    QmiMessageUimChangeProvisioningSessionOutput *output;
+    GError                                       *error = NULL;
+
+    output = qmi_client_uim_change_provisioning_session_finish (client, res, &error);
+    if (!output || !qmi_message_uim_change_provisioning_session_output_get_result (output, &error)) {
+        mm_obj_warn (self, "failed to activate primary GW provisioning session: %s",
+                     error ? error->message : "unknown");
+        g_clear_error (&error);
+    } else {
+        mm_obj_msg (self, "activated primary GW provisioning session");
+    }
+    if (output)
+        qmi_message_uim_change_provisioning_session_output_unref (output);
+
+    g_task_return_new_error (task,
+                             MM_CORE_ERROR,
+                             MM_CORE_ERROR_RETRY,
+                             "Primary GW provisioning session activated, retrying unlock check");
+    g_object_unref (task);
+}
+
+static gboolean
+try_activate_gw_provisioning (MMBroadbandModemQmi             *self,
+                              QmiClientUim                    *client,
+                              QmiMessageUimGetCardStatusOutput *output,
+                              GTask                           *task)
+{
+    guint16  index_gw_primary = 0xFFFF;
+    GArray  *cards = NULL;
+    guint    i;
+
+    if (!qmi_message_uim_get_card_status_output_get_card_status (
+            output, &index_gw_primary, NULL, NULL, NULL, &cards, NULL))
+        return FALSE;
+
+    if (index_gw_primary != 0xFFFF || !cards)
+        return FALSE;
+
+    for (i = 0; i < cards->len; i++) {
+        QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
+        QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2 *app;
+        QmiMessageUimChangeProvisioningSessionInput *input;
+
+        card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, i);
+        if (card->card_state != QMI_UIM_CARD_STATE_PRESENT || !card->applications || card->applications->len == 0)
+            continue;
+
+        app = &g_array_index (card->applications,
+                              QmiMessageUimGetCardStatusOutputCardStatusCardsElementApplicationsElementV2, 0);
+        if (!app->application_identifier_value || app->application_identifier_value->len == 0)
+            continue;
+
+        mm_obj_msg (self, "activating primary GW provisioning session on slot %u...", i + 1);
+        input = qmi_message_uim_change_provisioning_session_input_new ();
+        qmi_message_uim_change_provisioning_session_input_set_session_change (
+            input, QMI_UIM_SESSION_TYPE_PRIMARY_GW_PROVISIONING, TRUE, NULL);
+        qmi_message_uim_change_provisioning_session_input_set_application_information (
+            input, (guint8)(i + 1), app->application_identifier_value, NULL);
+        qmi_client_uim_change_provisioning_session (
+            client, input, 5, g_task_get_cancellable (task),
+            (GAsyncReadyCallback) activate_gw_provisioning_ready, task);
+        qmi_message_uim_change_provisioning_session_input_unref (input);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static void
 unlock_required_uim_get_card_status_ready (QmiClientUim *client,
                                            GAsyncResult *res,
                                            GTask        *task)
@@ -898,6 +972,11 @@ unlock_required_uim_get_card_status_ready (QmiClientUim *client,
         g_prefix_error (&error, "QMI operation failed: ");
         g_task_return_error (task, error);
         g_object_unref (task);
+        return;
+    }
+
+    if (try_activate_gw_provisioning (self, client, output, task)) {
+        qmi_message_uim_get_card_status_output_unref (output);
         return;
     }
 
@@ -964,21 +1043,21 @@ dms_uim_get_pin_status_ready (QmiClientDms *client,
             return;
         }
 
-        /* Internal and uim-uninitialized errors are retry-able before being fatal */
+        /* On dual-SIM QCOM SoCs, UIM_UNINITIALIZED or INTERNAL means no
+         * Primary GW provisioning session is active yet (and legacy DMS UIM
+         * commands like DMS UIM Get CK Status can power down the SIM while
+         * PIN-locked). Switch to QMI UIM service and auto-activate the slot. */
         if (g_error_matches (error,
                              QMI_PROTOCOL_ERROR,
-                             QMI_PROTOCOL_ERROR_INTERNAL) ||
+                             QMI_PROTOCOL_ERROR_UIM_UNINITIALIZED) ||
             g_error_matches (error,
                              QMI_PROTOCOL_ERROR,
-                             QMI_PROTOCOL_ERROR_UIM_UNINITIALIZED)) {
-            g_task_return_new_error (task,
-                                     MM_CORE_ERROR,
-                                     MM_CORE_ERROR_RETRY,
-                                     "Couldn't get PIN status (retry): %s",
-                                     error->message);
-            g_object_unref (task);
+                             QMI_PROTOCOL_ERROR_INTERNAL)) {
             g_error_free (error);
             qmi_message_dms_uim_get_pin_status_output_unref (output);
+            self->priv->dms_uim_deprecated = TRUE;
+            ctx->step++;
+            load_unlock_required_context_step (task);
             return;
         }
 
@@ -3133,14 +3212,25 @@ modem_3gpp_load_enabled_facility_locks (MMIfaceModem3gpp *self,
     task = g_task_new (self, NULL, callback, user_data);
     g_task_set_task_data (task, ctx, (GDestroyNotify)load_enabled_facility_locks_context_free);
 
-    /* If tagged by udev, perform a reduced facility lock query via DMS
-     * by skipping get_ck_status and process get_pin_status only
+    /* If tagged by udev, perform a reduced facility lock query by skipping
+     * personalization queries (DMS get_ck_status / UIM get_configuration)
+     * which can crash/power-down the SIM session on some Qualcomm SoCs.
      */
     port = MM_PORT (mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (self)));
     if (mm_kernel_device_get_global_property_as_boolean (mm_port_peek_kernel_device (port),
                                                          "ID_MM_QMI_FACILITY_LOCK_QUERY_REDUCED")) {
-        mm_obj_dbg (self, "performing reduced facility lock query (DMS)");
-        get_sim_lock_status_via_pin_status (task);
+        if (!MM_BROADBAND_MODEM_QMI (self)->priv->dms_uim_deprecated) {
+            mm_obj_dbg (self, "performing reduced facility lock query (DMS)");
+            get_sim_lock_status_via_pin_status (task);
+        } else {
+            mm_obj_dbg (self, "performing reduced facility lock query (UIM)");
+            qmi_client_uim_get_card_status (QMI_CLIENT_UIM (ctx->client),
+                                            NULL,
+                                            5,
+                                            NULL,
+                                            (GAsyncReadyCallback) get_sim_lock_status_via_get_card_status_ready,
+                                            task);
+        }
         return;
     }
 
