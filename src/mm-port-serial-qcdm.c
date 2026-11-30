@@ -22,6 +22,7 @@
 
 #include <ModemManager.h>
 #include <mm-errors-types.h>
+#include <sys/endian.h>
 
 #include "mm-port-serial-qcdm.h"
 #include "libqcdm/src/com.h"

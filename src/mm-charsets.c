@@ -42,7 +42,11 @@ typedef struct {
 
 static const CharsetSettings charset_settings[] = {
     { MM_MODEM_CHARSET_UTF8,    "UTF-8",   "UTF8",   "UTF-8"     },
+#ifndef __ANDROID__
     { MM_MODEM_CHARSET_UCS2,    "UCS2",    NULL,     "UCS-2BE"   },
+#else
+    { MM_MODEM_CHARSET_UCS2,    "UCS2",    NULL,     "UTF-16BE"  },
+#endif
     { MM_MODEM_CHARSET_IRA,     "IRA",     "ASCII",  "ASCII"     },
     { MM_MODEM_CHARSET_GSM,     "GSM",     NULL,     NULL        },
     { MM_MODEM_CHARSET_8859_1,  "8859-1",  NULL,     "ISO8859-1" },
